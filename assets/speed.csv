@@ -1,0 +1,13 @@
+build,round,task,tokens,finish,predicted_ms,tok_s
+b65-r2-stock,1,zh,160,length,7609.2,20.895758
+b65-r2-stock,1,en,160,length,7913.4,20.092501
+b65-r2-stock,1,code,160,length,9117.6,17.4388
+b65-r2-stock,2,zh,160,length,7913.1,20.093263
+b65-r2-stock,2,en,160,length,7874.6,20.191502
+b65-r2-stock,2,code,160,length,10623.1,14.967382
+b65-r2-fast,1,zh,160,length,7256.3,21.911994
+b65-r2-fast,1,en,160,length,7596.4,20.930967
+b65-r2-fast,1,code,160,length,8816.6,18.034163
+b65-r2-fast,2,zh,160,length,7322.0,21.715378
+b65-r2-fast,2,en,160,length,7590.4,20.947513
+b65-r2-fast,2,code,160,length,7819.1,20.334821

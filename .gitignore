@@ -1,0 +1,12 @@
+/.work/
+/.venv/
+/experiments/
+/models/
+__pycache__/
+*.gguf
+*.exe
+*.dll
+*.log
+*.pyc
+*.env
+*.partial

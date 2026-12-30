@@ -1,0 +1,141 @@
+--- a/src/ds4/ds4_gguf.cu
++++ b/src/ds4/ds4_gguf.cu
+@@ -87,9 +87,11 @@
+ // ERNIE-5.5's dense FP8 as Baidu publishes it: a weight is its E4M3 value (sign, 4 exponent bits of bias 7, 3 mantissa
+ // bits; E4M3FN: no infinities, its NaN never in a checkpoint) times its block's F32 scale - exact in F32.
+ __device__ __forceinline__ float e4m3_value(uint32_t b) {
+-    const uint32_t e = (b >> 3) & 15u, m = b & 7u;
+-    const float v = e != 0 ? __uint_as_float(((e + 120u) << 23) | (m << 20)) : (float) m * 0.001953125f;   // 2^-9 m
+-    return (b & 0x80u) ? -v : v;
++    // The low seven bits are already the packed exponent and mantissa. Rebase
++    // them together, retaining the exact subnormal path and the sign of zero.
++    const uint32_t mag = b & 127u;
++    const float v = mag < 8u ? (float)mag * 0.001953125f : __uint_as_float((mag + 960u) << 20);
++    return __uint_as_float(__float_as_uint(v) | ((b & 128u) << 24));
+ }
+ // grid (max rows / 8, jobs): a warp a row, each of its activations' dot in F32 - a lane 16 weights a step (16 bytes,
+ // within one 128-wide block: its scale once for them)
+--- a/src/ds4/ds4_model.cu
++++ b/src/ds4/ds4_model.cu
+@@ -27895,8 +27895,17 @@
+     bool ernie_moe(Layer& l, Dev& d, int T, std::string& err) {
+         cudaStream_t s = d.st;
+         const int D = g.dim, E = g.edim(), FF = g.ff, PK = kErniePicks;
+-        gemv_f32(l.gate_w, d.x, l.n_exp, D, T, d.glog, 1024, s);
+-        gemv_f32(l.gate_w1, d.x, l.n_exp, D, T, d.e_glog1, 1024, s);
++        // A single launch for the two independent ERNIE routers at decode.
++        static const bool fast = std::getenv("B65_REFERENCE") == nullptr;
++        const bool one = fast && T == 1;
++        if (one) {
++            if (!gemv_f32_pair(l.gate_w, l.n_exp, d.glog, l.gate_w1, l.n_exp, d.e_glog1, d.x, D, s, 1, 1024)) {
++                err = "B65 router GEMV pair failed"; return false;
++            }
++        } else {
++            gemv_f32(l.gate_w, d.x, l.n_exp, D, T, d.glog, 1024, s);
++            gemv_f32(l.gate_w1, d.x, l.n_exp, D, T, d.e_glog1, 1024, s);
++        }
+         ernie_route(d.glog, d.e_glog1, 1024, l.gate_bias, l.e_scale, l.n_exp, l.k_exp, g.norm_topk, T, d.e_ridx, d.e_rw, PK,
+                     s);
+         if (!mv(d, {job(l.fc1, d.x, d.e_lat, T, D, E)}, err)) return false;
+@@ -27917,7 +27926,14 @@
+         int nrows = 0, nslots = 0;
+         std::vector<Ent> ents;
+         std::vector<std::pair<int, float>> cpu_rows;   // slot -> (token, weight)
+-        std::vector<std::vector<std::pair<int, int>>> per((size_t) l.n_exp);   // expert -> (token, pick)
++        // Keep expert-ID order (also the reduction order), only visit routed experts.
++        // Host data is consumed synchronously, on a single decoding thread.
++        static thread_local std::vector<std::vector<std::pair<int,int>>> per;
++        static thread_local std::vector<int> active;
++        for (int e : active) per[(size_t)e].clear();
++        active.clear();
++        per.resize((size_t)l.n_exp);
++        if (one) { vex.reserve(PK); vrow0.reserve(PK); vn.reserve(PK); }
+         // (DS4_ERNIE_RX: a decoded token's picks the helper GPU holds - its slots and weights)
+         const bool rx_on = rx_api != nullptr && !rx_dead && T == 1 && l.rx_ctx >= 0 && !l.rx_slot.empty();
+         std::vector<uint32_t> rx_sl;
+@@ -27933,9 +27949,11 @@
+                 ++pr[e];
+                 l.heat[(size_t) e] += 1.0f;
+                 if (l.slot[(size_t) e] < 0) l.cpu_hits.push_back(e);
++                if (per[(size_t)e].empty()) active.push_back(e);
+                 per[(size_t) e].push_back({t, i});
+             }
+-        for (int e = 0; e < l.n_exp; ++e) {
++        std::sort(active.begin(), active.end());
++        for (int e : active) {
+             const auto& pe = per[(size_t) e];
+             if (pe.empty()) continue;
+             if (l.slot[(size_t) e] >= 0) {
+@@ -28003,12 +28021,18 @@
+         st.experts += (int64_t) T * l.k_exp;
+         st.cpu_experts += nslots;
+         if (nrows > 0) {
+-            ernie_gather(d.e_lat, ga, nrows, E, d.e_xe, s);
+-            std::vector<x3::MvJob> j;
++            // Every GPU expert consumes the same latent vector for a single token.
++            // Duplicate IDs (if ever returned) must still use the gathered rows.
++            const bool broadcast = one && (size_t)nrows == vex.size();
++            if (!broadcast) ernie_gather(d.e_lat, ga, nrows, E, d.e_xe, s);
++            static thread_local std::vector<x3::MvJob> j;
++            j.clear();
++            j.reserve(vex.size()*2);
+             for (size_t i = 0; i < vex.size(); ++i) {
+                 const auto& vm = l.vm[(size_t) vex[i]];
+-                j.push_back(job(vm[0], d.e_xe + (size_t) vrow0[i] * E, d.e_xg + (size_t) vrow0[i] * FF, vn[i], E, FF));
+-                j.push_back(job(vm[1], d.e_xe + (size_t) vrow0[i] * E, d.e_xu + (size_t) vrow0[i] * FF, vn[i], E, FF));
++                const float* input = broadcast ? d.e_lat : d.e_xe + (size_t) vrow0[i] * E;
++                j.push_back(job(vm[0], input, d.e_xg + (size_t) vrow0[i] * FF, vn[i], E, FF));
++                j.push_back(job(vm[1], input, d.e_xu + (size_t) vrow0[i] * FF, vn[i], E, FF));
+             }
+             if (!mv_n(d, j.data(), (int) j.size(), err)) return false;
+             situ_mul(d.e_xg, d.e_xu, (size_t) nrows * FF, g.situ_b, g.situ_l, d.e_xh, s);
+@@ -28023,7 +28047,8 @@
+             std::fill(h_part, h_part + (size_t) T * E, 0.0f);
+             // (the lane's buffers hold kSlots rows a call - a window's ten picks a token can take more: in batches)
+             for (size_t a = 0; a < ents.size();) {
+-                std::vector<Ent> part;
++                static thread_local std::vector<Ent> part;
++                part.clear();
+                 int base = ents[a].slot0, n = 0;
+                 while (a < ents.size() && n + ents[a].n <= kSlots) {
+                     part.push_back(ents[a]);
+--- a/tools/intel_src_pass.py
++++ b/tools/intel_src_pass.py
+@@ -361,15 +361,15 @@
+     ),
+     "src/ds4/ds4_gguf.cu": (   # (the tensor-core Q8 GEMV's launches: a template call in the bytes argument, in
+                                #  parentheses so the launch's arguments cut at its own commas - never reached on Intel)
+-        (2011, "(size_t) q8_tc_smem<2, 2, 16>(), s, J);", "(size_t) (q8_tc_smem<2, 2, 16>()), s, J);"),
+-        (2014, "(size_t) q8_tc_smem<1, 2, 32>(), s, J);", "(size_t) (q8_tc_smem<1, 2, 32>()), s, J);"),
++        (2013, "(size_t) q8_tc_smem<2, 2, 16>(), s, J);", "(size_t) (q8_tc_smem<2, 2, 16>()), s, J);"),
++        (2016, "(size_t) q8_tc_smem<1, 2, 32>(), s, J);", "(size_t) (q8_tc_smem<1, 2, 32>()), s, J);"),
+         # (the prompt sets' matrix-core kernels: no WMMA on Intel - the plain tile kernels; tc_ok() false)
+-        (1561, "bool tc_ok() {", "bool tc_ok() { if (true) return false;"),
++        (1563, "bool tc_ok() {", "bool tc_ok() { if (true) return false;"),
+         # (their launches: neither kernel compiled for Intel)
+-        (2460, "if (tc_ok()) pdl_launch(mx_set_wmma_kernel<true>, grid, kThreads, 0, s, k);", "if (false) {}", True),
+-        (2518, "if (tc_ok()) pdl_launch(mx_set_wmma_kernel<false>, grid, kThreads, 0, s, k);", "if (false) {}", True),
++        (2462, "if (tc_ok()) pdl_launch(mx_set_wmma_kernel<true>, grid, kThreads, 0, s, k);", "if (false) {}", True),
++        (2520, "if (tc_ok()) pdl_launch(mx_set_wmma_kernel<false>, grid, kThreads, 0, s, k);", "if (false) {}", True),
+         # (the GGUF window's wait for the host's answer - host_wait, as ds4_kernels.cu's)
+-        (2371, "pdl_launch(mx_wait_kernel, 1, 32, 0, s, a.wait_ptr, a.wait_val);",
++        (2373, "pdl_launch(mx_wait_kernel, 1, 32, 0, s, a.wait_ptr, a.wait_val);",
+          "::maya::sycl_compat::ds4::host_wait(s, a.wait_ptr, a.wait_val);"),
+     ),
+     "src/ds4/ds4_iq.cu": (   # (the gate / up's PAIR form for IQ3_XXS's token form alone: on Intel not RW 1's bits -
+@@ -477,13 +477,13 @@
+ # Intel build has no peer all-reduce (one GPU; CMakeLists.txt takes DS4_CUDA_PEER_AR away), so Intel reads them false
+ _DS4_PEER = {"src/ds4/ds4_kernels.cu": (4228, 6162),
+              "src/ds4/ds4_model.cu": (1299, 1367, 2583, 6178, 20144, 20834, 21167, 21594, 21604, 21626, 24818, 25171,
+-                                      25518, 28850, 29130)}
++                                      25518, 28875, 29155)}
+ _DS4_AMD = {"src/ds4/ds4_kernels.cu": (1686, 5063, 5326, 5747, 5771, 5919),
+             # (the EXL3 kernels maya-ds4 runs: AMD's byte-sum / permute / funnel-shift builtins, its packed 16-bit
+             #  multiplies, its address-space cast, its gfx11 prompt kernels - Intel takes CUDA's plain forms there and
+             #  AMD's portable kernels everywhere else, its per-arch choices answered "not that arch": maya_ds4_sycl.h)
+             "src/kernels/cuda/exl3.cu": (94, 105, 131, 167, 186, 385, 3085, 4263, 4291),
+-            "src/ds4/ds4_gguf.cu": (1432, 1572),
++            "src/ds4/ds4_gguf.cu": (1434, 1574),
+             "src/ds4/ds4_model.cu": (1966, 2682, 4334, 4459, 4492, 4506, 4587, 6325, 6447, 6777, 6817, 6850, 6874,
+                                      8079, 10204, 12634, 18252, 22247, 22294, 22356, 22406, 25212)}
+ KEEP_AMD.update({"src/hy4/hy4_kernels.cu": (1292, 2544, 3558, 4152, 4728),

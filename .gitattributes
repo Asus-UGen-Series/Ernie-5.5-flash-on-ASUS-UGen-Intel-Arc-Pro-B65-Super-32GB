@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.patch -text
+*.bin binary
+*.jsonl -text
+*.csv -text
+*.cmd text eol=crlf
